@@ -89,6 +89,8 @@ torchvision.io.write_video("watermarked.mp4", watermarked, fps=30)
 ```
 
 > 💡 **For standalone usage without dependencies**, see our [TorchScript guide](docs/torchscript.md) for pre-compiled models.
+>
+> To run the detector outside of PyTorch (ONNX Runtime, browser, mobile), see the [ONNX export guide](docs/onnx.md).
 
 ## Installation
 
