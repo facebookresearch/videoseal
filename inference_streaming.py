@@ -9,6 +9,7 @@ Test with:
 """
 
 import os
+from itertools import islice
 import ffmpeg
 import numpy as np
 import torch
@@ -29,6 +30,48 @@ def embed_video_clip(
     processed_clip = outputs["imgs_w"]
     processed_clip = (processed_clip * 255.0).byte().permute(0, 2, 3, 1).numpy()
     return processed_clip
+
+
+def embed_video_chunks(model, frames, msgs, chunk_size):
+    """Yield watermarked chunks while keeping key frames aligned to the video start."""
+    step_size = model.step_size
+    if chunk_size < 1 or step_size < 1:
+        raise ValueError("Chunk size and watermark step size must be positive")
+
+    # Interpolation uses the next key frame too. Keep its existing per-clip behavior.
+    if model.video_mode == "interpolate":
+        batch_size = chunk_size
+    else:
+        batch_size = chunk_size // step_size * step_size
+
+    frames = iter(frames)
+    if batch_size:
+        while batch := list(islice(frames, batch_size)):
+            yield embed_video_clip(model, np.stack(batch), msgs)
+        return
+
+    # An interval can span several batches. Carry its first frame forward so
+    # the model uses the same watermark pattern until the next key frame.
+    processed = 0
+    anchor = None
+    while True:
+        phase = processed % step_size
+        # Reserve room for the reference frame on continuation batches.
+        capacity = chunk_size - 1 if phase and chunk_size > 1 else chunk_size
+        batch = list(islice(frames, min(capacity, step_size - phase)))
+        if not batch:
+            return
+        if phase == 0:
+            anchor = batch[0]
+        model_input = np.stack(([anchor] if phase else []) + batch)
+        try:
+            # Bound the model's internal propagation tensor as well as its input.
+            model.step_size = len(model_input)
+            marked = embed_video_clip(model, model_input, msgs)
+        finally:
+            model.step_size = step_size
+        yield marked[1:] if phase else marked
+        processed += len(batch)
 
 
 def embed_video(
@@ -79,29 +122,12 @@ def embed_video(
 
     # Process the video
     frame_size = width * height * 3
-    chunk = np.zeros((chunk_size, height, width, 3), dtype=np.uint8)
-    frames_in_chunk = 0
-
-    for in_bytes in tqdm.tqdm(
-        iter(lambda: process1.stdout.read(frame_size), b""),
-        total=num_frames,
-        desc="Watermark embedding",
-    ):
-        # Convert bytes to frame and add to chunk
-        frame = np.frombuffer(in_bytes, np.uint8).reshape([height, width, 3])
-        chunk[frames_in_chunk] = frame
-        frames_in_chunk += 1
-
-        # Process chunk when full
-        if frames_in_chunk == chunk_size:
-            # print(f"embedding at frame: {frame_idx}")
-            processed_frames = embed_video_clip(model, chunk, msgs)
-            process2.stdin.write(processed_frames.tobytes())
-            frames_in_chunk = 0
-
-    # Process final partial chunk if any
-    if frames_in_chunk > 0:
-        processed_frames = embed_video_clip(model, chunk[:frames_in_chunk], msgs)
+    raw_frames = iter(lambda: process1.stdout.read(frame_size), b"")
+    frames = (
+        np.frombuffer(raw, np.uint8).reshape(height, width, 3)
+        for raw in tqdm.tqdm(raw_frames, total=num_frames, desc="Watermark embedding")
+    )
+    for processed_frames in embed_video_chunks(model, frames, msgs, chunk_size):
         process2.stdin.write(processed_frames.tobytes())
 
     process1.stdout.close()
@@ -166,6 +192,8 @@ def main(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     video_model = videoseal.load("videoseal")
+    if args.step_size is not None:
+        video_model.step_size = args.step_size
     video_model.eval()
     video_model.to(device)
     video_model.compile()
@@ -220,6 +248,11 @@ if __name__ == "__main__":
         "--output_dir", type=str, help="Output directory", default="outputs"
     )
     parser.add_argument("--do_audio", type=utils.bool_inst, default=False)
+    parser.add_argument(
+        "--step-size", type=int, help="Frame interval between watermark key frames"
+    )
     args = parser.parse_args()
+    if args.step_size is not None and args.step_size < 1:
+        parser.error("--step-size must be positive")
 
     main(args)
