@@ -10,14 +10,15 @@ Test with:
 
 import os
 from itertools import islice
+
 import ffmpeg
 import numpy as np
 import torch
 import tqdm
 
 import videoseal
-from videoseal.models import Videoseal
 from videoseal.evals.metrics import bit_accuracy
+from videoseal.models import Videoseal
 
 
 def embed_video_clip(
@@ -33,7 +34,11 @@ def embed_video_clip(
 
 
 def embed_video_chunks(model, frames, msgs, chunk_size):
-    """Yield watermarked chunks while keeping key frames aligned to the video start."""
+    """Yield chunks with repeat and alternate key frames aligned to the video start.
+
+    A continuation carries one reference frame. With a chunk size of one,
+    this means passing two frames to the model while still reading one at a time.
+    """
     step_size = model.step_size
     if chunk_size < 1 or step_size < 1:
         raise ValueError("Chunk size and watermark step size must be positive")
@@ -57,7 +62,7 @@ def embed_video_chunks(model, frames, msgs, chunk_size):
     while True:
         phase = processed % step_size
         # Reserve room for the reference frame on continuation batches.
-        capacity = chunk_size - 1 if phase and chunk_size > 1 else chunk_size
+        capacity = max(1, chunk_size - 1) if phase else chunk_size
         batch = list(islice(frames, min(capacity, step_size - phase)))
         if not batch:
             return
@@ -192,8 +197,9 @@ def main(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     video_model = videoseal.load("videoseal")
-    if args.step_size is not None:
-        video_model.step_size = args.step_size
+    step_size = getattr(args, "step_size", None)
+    if step_size is not None:
+        video_model.step_size = step_size
     video_model.eval()
     video_model.to(device)
     video_model.compile()
@@ -240,6 +246,7 @@ def main(args):
 if __name__ == "__main__":
 
     import argparse
+
     import videoseal.utils as utils
 
     parser = argparse.ArgumentParser(description="Process a video with Video Seal")
@@ -249,7 +256,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--do_audio", type=utils.bool_inst, default=False)
     parser.add_argument(
-        "--step-size", type=int, help="Frame interval between watermark key frames"
+        "--step-size",
+        type=int,
+        help="Frame interval between watermark key frames (default: model setting)",
     )
     args = parser.parse_args()
     if args.step_size is not None and args.step_size < 1:
