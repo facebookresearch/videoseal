@@ -255,6 +255,36 @@ class Videoseal(Wam):
         }
         return outputs
 
+    def _resize_video_frames(self, frames, interpolation):
+        resized = frames.clone()
+        if resized.shape[-2:] != (self.img_size, self.img_size):
+            resized = F.interpolate(
+                resized, size=(self.img_size, self.img_size), **interpolation
+            )
+        return resized.to(self.device)
+
+    def _predict_video_watermark(self, frames, msgs):
+        if self.embedder.yuv:
+            frames = self.rgb2yuv(frames)[:, 0:1]
+        return self.embedder(frames, msgs.to(self.device))
+
+    def _blend_video_watermark(
+        self, frames, resized_frames, patterns, interpolation, lowres_attenuation
+    ):
+        if self.attenuation is not None and lowres_attenuation:
+            self.attenuation.to(resized_frames.device)
+            patterns = self.attenuation.heatmaps(resized_frames) * patterns
+
+        patterns = patterns.to(frames.device)
+        if frames.shape[-2:] != (self.img_size, self.img_size):
+            patterns = F.interpolate(patterns, size=frames.shape[-2:], **interpolation)
+
+        if self.attenuation is not None and not lowres_attenuation:
+            self.attenuation.to(frames.device)
+            patterns = self.attenuation.heatmaps(frames) * patterns
+
+        return self.blender(frames, patterns)
+
     @torch.no_grad()
     def embed(
         self,
@@ -299,44 +329,14 @@ class Videoseal(Wam):
             if nimgs_in_ck < chunk_size:
                 msgs = msgs[:nimgs_in_ck]
 
-            # interpolate
-            all_imgs_res = all_imgs_in_ck.clone()
-            if all_imgs_res.shape[-2:] != (self.img_size, self.img_size):
-                all_imgs_res = F.interpolate(all_imgs_res, size=(self.img_size, self.img_size),
-                                            **interpolation)
-            all_imgs_res = all_imgs_res.to(self.device)
-
-            # choose one frame every step_size
-            imgs_res = all_imgs_res[::step_size]  # n 3 h w
-
-            # get deltas for the chunk, and repeat them for each frame in the chunk
-            if self.embedder.yuv:  # take y channel only
-                imgs_res = self.rgb2yuv(imgs_res)[:, 0:1]
-            preds_w = self.embedder(imgs_res, msgs.to(self.device))
-            
-            # use _apply_video_mode to expand predictions based on video_mode
-            preds_w = self._apply_video_mode(preds_w, len(all_imgs_in_ck), step_size, self.video_mode)
-
-            # attenuate at low resolution if needed
-            if self.attenuation is not None and lowres_attenuation:
-                self.attenuation.to(all_imgs_res.device)
-                hmaps = self.attenuation.heatmaps(all_imgs_res)
-                preds_w = hmaps * preds_w
-            
-            # interpolate back
-            preds_w = preds_w.to(imgs.device)
-            if all_imgs_in_ck.shape[-2:] != (self.img_size, self.img_size):
-                preds_w = F.interpolate(preds_w, size=all_imgs_in_ck.shape[-2:],
-                                        **interpolation)
-
-            # attenuate at full resolution if needed
-            if self.attenuation is not None and not lowres_attenuation:
-                self.attenuation.to(all_imgs_in_ck.device)
-                hmaps = self.attenuation.heatmaps(all_imgs_in_ck)
-                preds_w = hmaps * preds_w
-
-            # blend
-            all_imgs_in_ck_w = self.blender(all_imgs_in_ck, preds_w)
+            all_imgs_res = self._resize_video_frames(all_imgs_in_ck, interpolation)
+            preds_w = self._predict_video_watermark(all_imgs_res[::step_size], msgs)
+            preds_w = self._apply_video_mode(
+                preds_w, len(all_imgs_in_ck), step_size, self.video_mode
+            )
+            all_imgs_in_ck_w = self._blend_video_watermark(
+                all_imgs_in_ck, all_imgs_res, preds_w, interpolation, lowres_attenuation
+            )
             imgs_w[start: end, ...] = all_imgs_in_ck_w  # n 3 h w
 
         # clamp

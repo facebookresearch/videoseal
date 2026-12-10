@@ -28,6 +28,22 @@ class FrameIdModel:
         return {"imgs_w": patterns}
 
 
+class FramePatternEmbedder(torch.nn.Module):
+    yuv = False
+
+    def __init__(self):
+        super().__init__()
+        self.scale = torch.nn.Parameter(torch.tensor(0.4))
+
+    def forward(self, frames, messages):
+        return frames * self.scale + messages[:, :, None, None]
+
+
+class FrameAttenuation(torch.nn.Module):
+    def heatmaps(self, frames):
+        return frames.mean(dim=1, keepdim=True)
+
+
 class TestStreamingEmbedding(unittest.TestCase):
     def test_streamed_frames_follow_global_step(self):
         cases = ((16, 4, 33), (16, 10, 32), (16, 35, 74), (16, 10000, 32), (1, 3, 8))
@@ -57,7 +73,8 @@ class TestStreamingEmbedding(unittest.TestCase):
     def test_existing_chunk_output_is_preserved(self):
         frames = np.arange(1, 34, dtype=np.uint8).reshape(-1, 1, 1, 1)
         message = torch.zeros(1, 1)
-        for step_size, mode in ((4, "repeat"), (4, "alternate"), (10, "interpolate")):
+        for mode in ("repeat", "alternate"):
+            step_size = 4
             with self.subTest(mode=mode):
                 model = FrameIdModel(step_size, mode)
                 expected = np.concatenate(
@@ -70,6 +87,31 @@ class TestStreamingEmbedding(unittest.TestCase):
                     list(embed_video_chunks(model, iter(frames), message, 16))
                 )
                 np.testing.assert_array_equal(actual, expected)
+
+    def test_streamed_interpolation_matches_whole_clip(self):
+        rng = np.random.default_rng(5)
+        frames = rng.integers(0, 256, size=(74, 6, 8, 3), dtype=np.uint8)
+        msg = torch.tensor([[0.1]])
+        for step_size in (1, 4, 10, 35, 10000):
+            with self.subTest(step_size=step_size):
+                model = Videoseal(
+                    embedder=FramePatternEmbedder(),
+                    detector=None,
+                    augmenter=None,
+                    attenuation=FrameAttenuation(),
+                    img_size=4,
+                    chunk_size=len(frames),
+                    step_size=step_size,
+                    video_mode="interpolate",
+                )
+                expected = embed_video_clip(model, frames, msg)
+                key_frames = iter(frames[::step_size]) if step_size > 1 else None
+                chunks = list(
+                    embed_video_chunks(model, iter(frames), msg, 16, key_frames)
+                )
+                self.assertLessEqual(max(map(len, chunks)), 16)
+                actual = np.concatenate(chunks)
+                np.testing.assert_allclose(actual.astype(int), expected, atol=1, rtol=0)
 
 
 if __name__ == "__main__":
