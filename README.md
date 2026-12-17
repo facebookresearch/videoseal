@@ -93,6 +93,10 @@ torchvision.io.write_video("watermarked.mp4", watermarked, fps=30)
 ## Installation
 
 
+From the repository root, use `pip install .` for inference or
+`pip install '.[train]'` to include TensorBoard for VideoSeal and WMForger training.
+The full `requirements.txt` setup below already includes TensorBoard.
+
 ### Requirements
 
 Version of Python is 3.10 (pytorch > 2.3, torchvision 0.16.0, torchaudio 2.1.0, cuda 12.1).
